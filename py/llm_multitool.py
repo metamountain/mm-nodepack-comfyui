@@ -34,13 +34,17 @@ import csv
 import json
 import logging
 import os
+import platform
 import re
 import shutil
 import signal
 import subprocess
+import sys
+import tarfile
 import tempfile
 import threading
 import time
+import zipfile
 from io import BytesIO, StringIO
 from urllib.parse import urlsplit
 
@@ -138,7 +142,8 @@ HELP = {
 
     "backend":
         "Which server API to speak: llama.cpp, Ollama, Unsloth or OpenAI.\n"
-        "OpenAI servers ignore top_k, min_p and repetition_penalty.",
+        "OpenAI servers ignore top_k, min_p and repetition_penalty.\n"
+        "Starts nothing: to run a GGUF on this computer, pick it in local_model.",
 
     "extra_body":
         "Extra JSON merged into the request, overriding the fields above.\n"
@@ -599,10 +604,16 @@ LOCAL_DEVICE   = os.environ.get("LLM_MULTITOOL_DEVICE", "auto").strip().lower()
 if LOCAL_DEVICE not in _DEVICES:
     LOCAL_DEVICE = "auto"
 _COMPUTE_MARGIN = 768 * 1024 * 1024   # llama.cpp compute buffers + CUDA context
-# llama.cpp (or a fork such as BeeLlama): env LLAMA_SERVER_BIN, old name BEELLAMA_BIN, then PATH
-LLAMA_SERVER_BIN = (os.environ.get("LLAMA_SERVER_BIN") or os.environ.get("BEELLAMA_BIN")
-                    or shutil.which("llama-server") or "")
-_STATE_DIR     = os.path.join(tempfile.gettempdir(), "llm_multitool")
+# llama.cpp (or a fork such as BeeLlama), resolved on first use by _llama_server_bin():
+# env LLAMA_SERVER_BIN (old name BEELLAMA_BIN), PATH, the pack's own download, known
+# bundles (Unsloth Studio), else a one-time download of the official release.
+LLAMA_SERVER_BIN = ""
+_PACK_DIR      = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_LLAMA_DIR     = os.path.join(_PACK_DIR, "bin", "llama.cpp")
+_LLAMA_RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
+_LLAMA_DL_PREFIX = "https://github.com/ggml-org/llama.cpp/releases/download/"
+_LLAMA_MAX_DL  = 400 * 1024 * 1024   # refuse anything bigger than a sane archive
+_STATE_DIR    = os.path.join(tempfile.gettempdir(), "llm_multitool")
 _PID_FILE      = os.path.join(_STATE_DIR, f"local_server_{LOCAL_PORT}.pid")
 _LOG_FILE      = os.path.join(_STATE_DIR, f"local_server_{LOCAL_PORT}.log")
 _MMPROJ_PREF   = ("f16", "bf16", "f32")
@@ -765,6 +776,168 @@ def _is_llama_server(pid: int) -> bool:
         names.add(os.path.splitext(os.path.basename(LLAMA_SERVER_BIN))[0].lower().encode())
     out = subprocess.run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True).stdout
     return any(n in out.lower() for n in names)
+
+
+def _server_exe_name() -> str:
+    return "llama-server.exe" if os.name == "nt" else "llama-server"
+
+
+def _find_in_tree(root: str):
+    """First llama-server binary below `root`, or None."""
+    exe = _server_exe_name()
+    if not os.path.isdir(root):
+        return None
+    for dirpath, _dirs, files in os.walk(root):
+        if exe in files:
+            return os.path.join(dirpath, exe)
+    return None
+
+
+def _known_bundles() -> list:
+    """llama-server copies other apps install (checked after env and PATH)."""
+    home = os.path.expanduser("~")
+    unsloth = os.path.join(home, ".unsloth", "llama.cpp")
+    exe = _server_exe_name()
+    return [
+        os.path.join(unsloth, "build", "bin", "Release", exe),   # Unsloth Studio, Windows
+        os.path.join(unsloth, "build", "bin", exe),              # Unsloth Studio, Linux/macOS
+        os.path.join(unsloth, exe),
+    ]
+
+
+def _llama_asset_pattern():
+    """Regex for the official release archive of this platform, or None.
+    Vulkan on Windows/Linux runs on NVIDIA, AMD and Intel GPUs without a CUDA
+    runtime; the macOS builds use Metal."""
+    machine = platform.machine().lower()
+    arm = machine in ("arm64", "aarch64")
+    x64 = machine in ("amd64", "x86_64", "x64")
+    if os.name == "nt" and x64:
+        return re.compile(r"^llama-b\d+-bin-win-vulkan-x64\.zip$")
+    if _sys_platform() == "darwin":
+        return re.compile(r"^llama-b\d+-bin-macos-%s\.tar\.gz$" % ("arm64" if arm else "x64"))
+    if _sys_platform().startswith("linux") and (x64 or arm):
+        return re.compile(r"^llama-b\d+-bin-ubuntu-vulkan-%s\.tar\.gz$" % ("arm64" if arm else "x64"))
+    return None
+
+
+def _sys_platform() -> str:
+    return sys.platform   # own function so tests can fake the platform
+
+
+def _pick_llama_asset(releases: list, pattern):
+    """(tag, name, url, size) of the newest release that has this platform's
+    archive, or None. Only official ggml-org download URLs are accepted."""
+    for rel in releases or []:
+        for a in rel.get("assets") or []:
+            name, url = str(a.get("name") or ""), str(a.get("browser_download_url") or "")
+            if pattern.match(name) and url.startswith(_LLAMA_DL_PREFIX):
+                return rel.get("tag_name") or "?", name, url, int(a.get("size") or 0)
+    return None
+
+
+def _safe_extract(archive: str, dest: str):
+    """Unpack a .zip / .tar.gz into `dest`, refusing members that would land
+    outside it (absolute paths, '..', links pointing out)."""
+    root = os.path.realpath(dest)
+
+    def inside(p):
+        full = os.path.realpath(os.path.join(root, p))
+        return full == root or full.startswith(root + os.sep)
+
+    if archive.endswith(".zip"):
+        with zipfile.ZipFile(archive) as z:
+            for m in z.namelist():
+                if not inside(m):
+                    raise ValueError(f"unsafe path in archive: {m}")
+            z.extractall(root)
+        return
+    with tarfile.open(archive, "r:gz") as t:
+        if hasattr(tarfile, "data_filter"):
+            t.extractall(root, filter="data")
+            return
+        for m in t.getmembers():
+            if not inside(m.name) or (m.issym() or m.islnk()) and not inside(
+                    os.path.join(os.path.dirname(m.name), m.linkname)):
+                raise ValueError(f"unsafe path in archive: {m.name}")
+        t.extractall(root)
+
+
+def _download_llama_server():
+    """Fetch the official llama.cpp build for this platform into the pack's
+    bin/llama.cpp folder -> (binary_path, error). Env
+    LLM_MULTITOOL_AUTO_DOWNLOAD=0 switches this off."""
+    if os.environ.get("LLM_MULTITOOL_AUTO_DOWNLOAD", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None, "auto download is off (LLM_MULTITOOL_AUTO_DOWNLOAD=0)"
+    pattern = _llama_asset_pattern()
+    if pattern is None:
+        return None, f"no prebuilt llama.cpp for {_sys_platform()}/{platform.machine()}"
+    try:
+        r = requests.get(_LLAMA_RELEASES, timeout=20,
+                         headers={"Accept": "application/vnd.github+json"})
+        r.raise_for_status()
+        pick = _pick_llama_asset(r.json(), pattern)
+        if pick is None:
+            return None, "no matching llama.cpp release found on GitHub"
+        tag, name, url, size = pick
+        if size > _LLAMA_MAX_DL:
+            return None, f"llama.cpp archive {name} is unexpectedly large ({size} bytes)"
+        bin_dir = os.path.dirname(_LLAMA_DIR)
+        os.makedirs(bin_dir, exist_ok=True)
+        print(f"[MM Nodepack] Downloading llama.cpp {tag} ({name}, {size // 1048576} MB) ...")
+        archive = os.path.join(bin_dir, name + ".part")
+        got = 0
+        with requests.get(url, stream=True, timeout=(20, 120)) as dl:
+            dl.raise_for_status()
+            with open(archive, "wb") as f:
+                for chunk in dl.iter_content(chunk_size=1 << 20):
+                    got += len(chunk)
+                    if got > _LLAMA_MAX_DL:
+                        raise ValueError("download exceeds the size limit")
+                    f.write(chunk)
+        final = archive[:-5]
+        os.replace(archive, final)
+        staging = _LLAMA_DIR + ".tmp"
+        shutil.rmtree(staging, ignore_errors=True)
+        os.makedirs(staging)
+        _safe_extract(final, staging)
+        os.remove(final)
+        shutil.rmtree(_LLAMA_DIR, ignore_errors=True)
+        os.replace(staging, _LLAMA_DIR)
+    except Exception as exc:
+        return None, f"llama.cpp download failed ({type(exc).__name__}: {exc})"
+    exe = _find_in_tree(_LLAMA_DIR)
+    if not exe:
+        return None, "llama.cpp archive has no llama-server binary"
+    if os.name != "nt":
+        os.chmod(exe, 0o755)
+    print(f"[MM Nodepack] llama.cpp {tag} installed: {exe}")
+    return exe, None
+
+
+def _llama_server_bin(download: bool = True):
+    """Path of the llama-server to start -> (path, error). Caches the hit in
+    LLAMA_SERVER_BIN; downloads the official build only when nothing is found."""
+    global LLAMA_SERVER_BIN
+    if LLAMA_SERVER_BIN and os.path.exists(LLAMA_SERVER_BIN):
+        return LLAMA_SERVER_BIN, None
+    env = os.environ.get("LLAMA_SERVER_BIN") or os.environ.get("BEELLAMA_BIN")
+    if env:
+        if not os.path.exists(env):
+            return None, "LLAMA_SERVER_BIN points to a missing file."
+        LLAMA_SERVER_BIN = env
+        return env, None
+    hit = (shutil.which("llama-server") or _find_in_tree(_LLAMA_DIR)
+           or next((p for p in _known_bundles() if os.path.isfile(p)), None))
+    if not hit and download:
+        hit, err = _download_llama_server()
+        if err:
+            return None, (f"llama-server not found and {err} -- install llama.cpp "
+                          "and put it on PATH, or set env LLAMA_SERVER_BIN to its full path.")
+    if not hit:
+        return None, "llama-server not found."
+    LLAMA_SERVER_BIN = hit
+    return hit, None
 
 
 def _log_tail(n=8) -> str:
@@ -1051,14 +1224,14 @@ def _start_local_server(label, paths, alias):
     if served is not None and _local_proc is None and not os.path.exists(_PID_FILE):
         return None, None, (f"Port {LOCAL_PORT} is used by another server ('{served}') -- "
                             "stop it, set env LLM_MULTITOOL_PORT, or pick 'server (api_url)'.")
-    if not LLAMA_SERVER_BIN or not os.path.exists(LLAMA_SERVER_BIN):
-        return None, None, ("llama-server not found -- put it on PATH or set env "
-                            "LLAMA_SERVER_BIN to its full path.")
+    server_bin, err = _llama_server_bin()
+    if err:
+        return None, None, err
 
     _stop_local_server()
     model_path, mmproj_path = paths
     cmd = [
-        LLAMA_SERVER_BIN,
+        server_bin,
         "--model", model_path,
         *(["--mmproj", mmproj_path] if mmproj_path else []),
         "--alias", alias,
@@ -1293,6 +1466,10 @@ class MMLLMMultitool(io.ComfyNode):
         elif not model_id or model_id.strip().lower() in ("auto", ""):
             resolved, model_extra, err = _get_active_model(base_url, api_key, backend, cap)
             if err:
+                if err.startswith("Cannot reach") and len(_local_model_options()) > 1:
+                    # 'backend' only picks the API dialect; the node starts a server
+                    # only for a GGUF picked in local_model
+                    err += " Or pick a GGUF in local_model and the node starts it for you."
                 return (f"ERROR: {err}", "", "none", mode)
             model_id = resolved
         model_label = model_id

@@ -144,7 +144,10 @@ knowledge goes stale.
   legacy positional workflows are remapped by name on load.
 - **`MMLLMMultitool` ("LLM Multitool MM")** — vision/text LLM calls against
   llama.cpp, Ollama, Unsloth Studio, OpenAI-compatible servers; optional own
-  `llama-server` (env `LLM_MULTITOOL_PORT`, default 8081).
+  `llama-server` (env `LLM_MULTITOOL_PORT`, default 8081), found via `_llama_server_bin()`:
+  env `LLAMA_SERVER_BIN` → PATH → the pack's own `bin/llama.cpp/` → Unsloth Studio's bundle →
+  one-time download of the official Vulkan/Metal release from `ggml-org/llama.cpp`
+  (`LLM_MULTITOOL_AUTO_DOWNLOAD=0` = off; `bin/` is gitignored).
 
 ## HTTP routes (all answer `{"ok": ...}` JSON)
 

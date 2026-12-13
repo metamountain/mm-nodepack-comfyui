@@ -957,3 +957,135 @@ def test_is_llama_server_exact_image_name(monkeypatch):
     # the filter found no process
     fake_run(b'INFO: No tasks running match the specified criteria.\r\n')
     assert llm_multitool._is_llama_server(1234) is False, "no matching task -> not our server"
+
+
+# -- llama-server auto setup ----------------------------------------------------
+
+def _no_server_env(monkeypatch, tmp_path):
+    """Isolate the lookup: no env vars, nothing on PATH, empty pack dir and home."""
+    monkeypatch.setattr(llm_multitool, "LLAMA_SERVER_BIN", "")
+    monkeypatch.delenv("LLAMA_SERVER_BIN", raising=False)
+    monkeypatch.delenv("BEELLAMA_BIN", raising=False)
+    monkeypatch.setattr(llm_multitool.shutil, "which", lambda name: None)
+    monkeypatch.setattr(llm_multitool, "_LLAMA_DIR", str(tmp_path / "pack" / "bin" / "llama.cpp"))
+    monkeypatch.setattr(llm_multitool, "_known_bundles", lambda: [str(tmp_path / "none" / "x")])
+
+
+@needs_comfy
+def test_llama_bin_env_wins(monkeypatch, tmp_path):
+    _no_server_env(monkeypatch, tmp_path)
+    exe = tmp_path / "custom-server"
+    exe.write_text("")
+    monkeypatch.setenv("LLAMA_SERVER_BIN", str(exe))
+    assert llm_multitool._llama_server_bin(download=False) == (str(exe), None)
+
+
+@needs_comfy
+def test_llama_bin_env_missing_file_is_error(monkeypatch, tmp_path):
+    _no_server_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("LLAMA_SERVER_BIN", str(tmp_path / "missing"))
+    path, err = llm_multitool._llama_server_bin(download=False)
+    assert path is None and "missing" in err
+
+
+@needs_comfy
+def test_llama_bin_finds_known_bundle(monkeypatch, tmp_path):
+    _no_server_env(monkeypatch, tmp_path)
+    bundle = tmp_path / "unsloth" / llm_multitool._server_exe_name()
+    bundle.parent.mkdir()
+    bundle.write_text("")
+    monkeypatch.setattr(llm_multitool, "_known_bundles", lambda: [str(tmp_path / "nope"), str(bundle)])
+    assert llm_multitool._llama_server_bin(download=False) == (str(bundle), None)
+    assert llm_multitool.LLAMA_SERVER_BIN == str(bundle), "the hit is cached"
+
+
+@needs_comfy
+def test_llama_bin_finds_own_download_before_bundle(monkeypatch, tmp_path):
+    _no_server_env(monkeypatch, tmp_path)
+    own = tmp_path / "pack" / "bin" / "llama.cpp" / "build" / llm_multitool._server_exe_name()
+    own.parent.mkdir(parents=True)
+    own.write_text("")
+    assert llm_multitool._llama_server_bin(download=False) == (str(own), None)
+
+
+@needs_comfy
+def test_llama_bin_download_opt_out(monkeypatch, tmp_path):
+    _no_server_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("LLM_MULTITOOL_AUTO_DOWNLOAD", "0")
+    monkeypatch.setattr(llm_multitool.requests, "get",
+                        lambda *a, **k: pytest.fail("no network access when opted out"))
+    path, err = llm_multitool._llama_server_bin()
+    assert path is None and "LLM_MULTITOOL_AUTO_DOWNLOAD=0" in err and "LLAMA_SERVER_BIN" in err
+
+
+@needs_comfy
+@pytest.mark.parametrize("plat,machine,expected", [
+    ("win32", "AMD64", "llama-b1-bin-win-vulkan-x64.zip"),
+    ("linux", "x86_64", "llama-b1-bin-ubuntu-vulkan-x64.tar.gz"),
+    ("linux", "aarch64", "llama-b1-bin-ubuntu-vulkan-arm64.tar.gz"),
+    ("darwin", "arm64", "llama-b1-bin-macos-arm64.tar.gz"),
+    ("darwin", "x86_64", "llama-b1-bin-macos-x64.tar.gz"),
+])
+def test_llama_asset_per_platform(monkeypatch, plat, machine, expected):
+    monkeypatch.setattr(llm_multitool, "_sys_platform", lambda: plat)
+    monkeypatch.setattr(llm_multitool.os, "name", "nt" if plat == "win32" else "posix")
+    monkeypatch.setattr(llm_multitool.platform, "machine", lambda: machine)
+    names = ["llama-b1-bin-win-vulkan-x64.zip", "llama-b1-bin-win-cuda-13.5-x64.zip",
+             "llama-b1-bin-ubuntu-vulkan-x64.tar.gz", "llama-b1-bin-ubuntu-vulkan-arm64.tar.gz",
+             "llama-b1-bin-macos-arm64.tar.gz", "llama-b1-bin-macos-x64.tar.gz",
+             "llama-b1-bin-ubuntu-x64.tar.gz"]
+    pattern = llm_multitool._llama_asset_pattern()
+    assert [n for n in names if pattern.match(n)] == [expected]
+
+
+@needs_comfy
+def test_pick_llama_asset_skips_empty_releases_and_foreign_urls():
+    import re as _re
+    pat = _re.compile(r"^llama-b\d+-bin-win-vulkan-x64\.zip$")
+    good = llm_multitool._LLAMA_DL_PREFIX + "b2/llama-b2-bin-win-vulkan-x64.zip"
+    releases = [
+        {"tag_name": "nightly", "assets": [{"name": "nightly-tag.txt"}]},
+        {"tag_name": "b3", "assets": [{"name": "llama-b3-bin-win-vulkan-x64.zip",
+                                        "browser_download_url": "https://evil.example/x.zip"}]},
+        {"tag_name": "b2", "assets": [{"name": "llama-b2-bin-win-vulkan-x64.zip",
+                                        "browser_download_url": good, "size": 5}]},
+    ]
+    assert llm_multitool._pick_llama_asset(releases, pat) == ("b2", "llama-b2-bin-win-vulkan-x64.zip", good, 5)
+    assert llm_multitool._pick_llama_asset([], pat) is None
+
+
+@needs_comfy
+def test_safe_extract_zip_and_traversal(tmp_path):
+    import zipfile as _zipfile
+    ok = tmp_path / "ok.zip"
+    with _zipfile.ZipFile(ok, "w") as z:
+        z.writestr("build/llama-server.exe", "x")
+    dest = tmp_path / "out"
+    dest.mkdir()
+    llm_multitool._safe_extract(str(ok), str(dest))
+    assert (dest / "build" / "llama-server.exe").read_text() == "x"
+
+    bad = tmp_path / "bad.zip"
+    with _zipfile.ZipFile(bad, "w") as z:
+        z.writestr("../escape.txt", "x")
+    dest2 = tmp_path / "out2"
+    dest2.mkdir()
+    with pytest.raises(ValueError):
+        llm_multitool._safe_extract(str(bad), str(dest2))
+    assert not (tmp_path / "escape.txt").exists()
+
+
+@needs_comfy
+def test_safe_extract_tar_rejects_traversal(tmp_path):
+    import io as _io
+    import tarfile as _tarfile
+    bad = tmp_path / "bad.tar.gz"
+    with _tarfile.open(bad, "w:gz") as t:
+        info = _tarfile.TarInfo("../escape.txt")
+        info.size = 1
+        t.addfile(info, _io.BytesIO(b"x"))
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with pytest.raises((ValueError, _tarfile.TarError)):
+        llm_multitool._safe_extract(str(bad), str(dest))
+    assert not (tmp_path / "escape.txt").exists()
